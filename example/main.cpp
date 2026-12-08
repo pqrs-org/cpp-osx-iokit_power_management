@@ -1,15 +1,32 @@
-#include <csignal>
+#include <cerrno>
+#include <cstring>
+#include <iostream>
+#include <memory>
 #include <pqrs/osx/autorelease_pool.hpp>
 #include <pqrs/osx/iokit_power_management.hpp>
-
-namespace {
-auto global_wait = pqrs::make_thread_wait();
-}
+#include <pthread.h>
+#include <signal.h>
 
 int main() {
-  std::signal(SIGINT, [](int) {
-    global_wait->notify();
-  });
+  sigset_t signals;
+  sigemptyset(&signals);
+  sigaddset(&signals, SIGINT);
+  // Block SIGINT before starting any threads so they inherit the mask.
+  if (const auto error = pthread_sigmask(SIG_BLOCK, &signals, nullptr); error != 0) {
+    std::cerr << "Failed to block SIGINT: " << std::strerror(error) << std::endl;
+    return 1;
+  }
+
+  // Restore the default disposition after blocking SIGINT so sigwait can
+  // receive it even if the parent ignored it.
+  struct sigaction action{};
+  action.sa_handler = SIG_DFL;
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGINT, &action, nullptr) != 0) {
+    const auto error = errno;
+    std::cerr << "Failed to restore the default SIGINT disposition: " << std::strerror(error) << std::endl;
+    return 1;
+  }
 
   auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
   auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(
@@ -29,58 +46,47 @@ int main() {
   auto monitor = std::make_unique<pqrs::osx::iokit_power_management::monitor>(dispatcher,
                                                                               run_loop_thread);
 
-  monitor->system_will_sleep.connect([](auto&& kernel_port,
-                                        auto&& notification_id,
-                                        auto&& wait) {
-    std::cout << "system_will_sleep" << std::endl;
-
-    // std::this_thread::sleep_for(std::chrono::milliseconds(3000));
-
-    IOAllowPowerChange(kernel_port, notification_id);
-
-    wait->notify();
-  });
-
-  monitor->system_will_power_on.connect([] {
-    std::cout << "system_will_power_on" << std::endl;
-  });
-
-  monitor->system_has_powered_on.connect([] {
-    std::cout << "system_has_powered_on" << std::endl;
-  });
-
-  monitor->can_system_sleep.connect([](auto&& kernel_port,
-                                       auto&& notification_id,
-                                       auto&& wait) {
-    std::cout << "can_system_sleep" << std::endl;
-
-    IOAllowPowerChange(kernel_port, notification_id);
-    // IOCancelPowerChange(kernel_port, notification_id);
-
-    wait->notify();
-  });
-
-  monitor->system_will_not_sleep.connect([] {
-    std::cout << "system_will_not_sleep" << std::endl;
-  });
-
-  monitor->error_occurred.connect([](auto&& message) {
-    std::cout << message << std::endl;
+  auto connection = monitor->connect({
+      .system_will_sleep = [](auto kernel_port, auto notification_id, const auto& wait) {
+        std::cout << "system_will_sleep" << std::endl;
+        IOAllowPowerChange(kernel_port, notification_id);
+        wait->notify();
+      },
+      .system_will_power_on = [] {
+        std::cout << "system_will_power_on" << std::endl;
+      },
+      .system_has_powered_on = [] {
+        std::cout << "system_has_powered_on" << std::endl;
+      },
+      .can_system_sleep = [](auto kernel_port, auto notification_id, const auto& wait) {
+        std::cout << "can_system_sleep" << std::endl;
+        IOAllowPowerChange(kernel_port, notification_id);
+        wait->notify();
+      },
+      .system_will_not_sleep = [] {
+        std::cout << "system_will_not_sleep" << std::endl;
+      },
+      .error_occurred = [](const auto& message) {
+        std::cout << message << std::endl;
+      },
   });
 
   monitor->async_start();
 
-  global_wait->wait_notice();
+  int exit_status = 0;
+  int received_signal;
+  if (const auto error = sigwait(&signals, &received_signal); error != 0) {
+    std::cerr << "Failed to wait for SIGINT: " << std::strerror(error) << std::endl;
+    exit_status = 1;
+  }
 
-  monitor = nullptr;
-
+  // Deregister the monitor while its IOKit run loop is still running.
+  monitor.reset();
   run_loop_thread->terminate();
-  run_loop_thread = nullptr;
-
   dispatcher->terminate();
-  dispatcher = nullptr;
 
-  std::cout << "finished" << std::endl;
-
-  return 0;
+  if (exit_status == 0) {
+    std::cout << "finished" << std::endl;
+  }
+  return exit_status;
 }

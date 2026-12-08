@@ -1,6 +1,7 @@
 #include <atomic>
 #include <boost/ut.hpp>
 #include <pqrs/osx/iokit_power_management.hpp>
+#include <utility>
 
 namespace {
 auto make_components() {
@@ -53,8 +54,9 @@ int main() {
 
     expect(!response.get_wait()->wait_notice_for(1ms));
     expect(response.try_start_callback());
+    expect(!response.try_start_callback());
 
-    response.allow_power_change_if_callback_not_started();
+    expect(!response.allow_power_change_if_callback_not_started());
 
     expect(allow_count == 0_i);
     expect(!response.get_wait()->wait_notice_for(0ms));
@@ -121,7 +123,24 @@ int main() {
     auto monitor = std::make_unique<pqrs::osx::iokit_power_management::monitor>(dispatcher,
                                                                                 run_loop_thread);
 
+    expect(!monitor->connect({}).connected());
+
+    pqrs::osx::iokit_power_management::monitor::handlers handlers{
+        .system_will_sleep = [](auto, auto, const auto&) {},
+        .error_occurred = [](const auto&) {},
+    };
+    auto first = monitor->connect(handlers);
+    expect(first.connected());
+    expect(static_cast<bool>(handlers.system_will_sleep));
+
+    auto second = monitor->connect(std::move(handlers));
+    expect(second.connected());
+    expect(!handlers.system_will_sleep);
+    expect(!handlers.error_occurred);
+
     monitor = nullptr;
+    expect(!first.connected());
+    expect(!second.connected());
 
     run_loop_thread->terminate();
     run_loop_thread = nullptr;

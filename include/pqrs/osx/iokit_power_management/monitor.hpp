@@ -8,14 +8,18 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <nod/nod.hpp>
 #include <pqrs/cf/run_loop_thread.hpp>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/gsl.hpp>
 #include <pqrs/osx/iokit_return.hpp>
 #include <pqrs/osx/kern_return.hpp>
+#include <pqrs/signal_slot/scoped_connection.hpp>
+#include <pqrs/signal_slot/signal.hpp>
 #include <pqrs/thread_wait.hpp>
+#include <string>
 #include <unordered_set>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace pqrs::osx::iokit_power_management {
@@ -26,9 +30,8 @@ namespace detail {
 //
 // If the dispatcher callback starts, the connected slot owns the final
 // IOAllowPowerChange or IOCancelPowerChange decision.
-// If the callback never starts because the dispatcher client is detached or the
-// wait times out, this object falls back to IOAllowPowerChange and wakes the run
-// loop thread.
+// If no handler takes responsibility, the monitor falls back to
+// IOAllowPowerChange and wakes the run loop thread.
 class pending_power_response final {
 public:
   using allow_power_change_function = std::function<void(io_connect_t, intptr_t)>;
@@ -40,8 +43,8 @@ public:
         IOAllowPowerChange(kernel_port,
                            notification_id);
       })
-      : kernel_port_(kernel_port),                          // Keep initializer list vertical.
-        notification_id_(notification_id),                  // Keep initializer list vertical.
+      : kernel_port_(kernel_port),         // Keep initializer list vertical.
+        notification_id_(notification_id), // Keep initializer list vertical.
         allow_power_change_(std::move(allow_power_change)) {
   }
 
@@ -52,7 +55,7 @@ public:
   [[nodiscard]] bool try_start_callback() {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    if (closed_) {
+    if (closed_ || callback_started_) {
       return false;
     }
 
@@ -62,7 +65,7 @@ public:
 
   // If detach_from_dispatcher removes the queued dispatcher callback before it
   // starts, call IOAllowPowerChange here instead of the connected slot.
-  void allow_power_change_if_callback_not_started() {
+  bool allow_power_change_if_callback_not_started() {
     bool allow = false;
 
     {
@@ -79,6 +82,7 @@ public:
       allow_power_change_(kernel_port_,
                           notification_id_);
     }
+    return allow;
   }
 
   void notify_wait() {
@@ -106,22 +110,48 @@ public:
   class lifetime final {};
 
   static constexpr auto sleep_prevention_wait_timeout = std::chrono::seconds(30);
-  using sleep_prevention_signal = nod::signal<void(io_connect_t, intptr_t, not_null_shared_ptr_t<thread_wait>)>;
+  using sleep_prevention_handler = std::function<void(io_connect_t, intptr_t, not_null_shared_ptr_t<thread_wait>)>;
 
-  // Signals (invoked from the dispatcher thread)
-  // Important: Connect or disconnect these signals before async_start.
+  struct handlers final {
+    sleep_prevention_handler system_will_sleep{};
+    std::function<void()> system_will_power_on{};
+    std::function<void()> system_has_powered_on{};
+    sleep_prevention_handler can_system_sleep{};
+    std::function<void()> system_will_not_sleep{};
+    std::function<void(const std::string&)> error_occurred{};
+  };
 
-  // wait->notify() must be called in callback.
-  sleep_prevention_signal system_will_sleep;
-  nod::signal<void()> system_will_power_on;
-  nod::signal<void()> system_has_powered_on;
-  // wait->notify() must be called in callback.
-  sleep_prevention_signal can_system_sleep;
-  nod::signal<void()> system_will_not_sleep;
+  // Omitted handlers are ignored. Handlers run on the dispatcher thread and
+  // must not let exceptions escape. Lvalues are copied. Rvalues are cleared.
+  // Connect before async_start and keep the connection while monitoring.
+  // Reset or destroy the connection outside its callbacks.
+  //
+  // The first connected handler for each sleep request owns the response.
+  // It must acknowledge the request and notify wait. Use IOAllowPowerChange
+  // for system_will_sleep. A can_system_sleep handler can also veto sleep
+  // with IOCancelPowerChange.
+  [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) {
+    return connect(handlers(callbacks));
+  }
 
-  nod::signal<void(const std::string&)> error_occurred;
+  [[nodiscard]] signal_slot::scoped_connection connect(handlers&& callbacks) {
+    if (!callbacks.system_will_sleep &&
+        !callbacks.system_will_power_on &&
+        !callbacks.system_has_powered_on &&
+        !callbacks.can_system_sleep &&
+        !callbacks.system_will_not_sleep &&
+        !callbacks.error_occurred) {
+      return {};
+    }
 
-  // Methods
+    auto subscriber = std::make_shared<subscription>(sleep_handlers_, callbacks);
+    return notifications_.connect([subscriber = std::move(subscriber)](const notification& event) {
+      std::visit([&](const auto& payload) {
+        payload.deliver(subscriber->callbacks);
+      },
+                 event);
+    });
+  }
 
   monitor(const monitor&) = delete;
 
@@ -194,6 +224,80 @@ public:
 private:
   using pending_power_response_ptr = not_null_shared_ptr_t<detail::pending_power_response>;
 
+  using sleep_handler_member = sleep_prevention_handler handlers::*;
+
+  // Check sleep-handler availability without emitting on the IOKit run loop.
+  // Subscribers that only observe wake or error events need no sleep response.
+  struct sleep_handler_counts {
+    std::atomic<std::size_t> will_sleep{};
+    std::atomic<std::size_t> can_sleep{};
+  };
+
+  struct subscription final {
+    subscription(std::shared_ptr<sleep_handler_counts> counts, handlers& source)
+        : counts(std::move(counts)) {
+      callbacks.system_will_sleep.swap(source.system_will_sleep);
+      callbacks.system_will_power_on.swap(source.system_will_power_on);
+      callbacks.system_has_powered_on.swap(source.system_has_powered_on);
+      callbacks.can_system_sleep.swap(source.can_system_sleep);
+      callbacks.system_will_not_sleep.swap(source.system_will_not_sleep);
+      callbacks.error_occurred.swap(source.error_occurred);
+      if (callbacks.system_will_sleep) {
+        ++this->counts->will_sleep;
+      }
+      if (callbacks.can_system_sleep) {
+        ++this->counts->can_sleep;
+      }
+    }
+
+    ~subscription() {
+      if (callbacks.system_will_sleep) {
+        --counts->will_sleep;
+      }
+      if (callbacks.can_system_sleep) {
+        --counts->can_sleep;
+      }
+    }
+
+    const std::shared_ptr<sleep_handler_counts> counts;
+    handlers callbacks;
+  };
+
+  struct sleep_notification {
+    sleep_handler_member _Nonnull handler;
+    io_connect_t kernel_port;
+    intptr_t notification_id;
+    const pending_power_response_ptr& response;
+
+    void deliver(const handlers& callbacks) const {
+      if (const auto& callback = callbacks.*handler; callback && response->try_start_callback()) {
+        callback(kernel_port, notification_id, response->get_wait());
+      }
+    }
+  };
+
+  struct power_notification {
+    std::function<void()> handlers::* _Nonnull handler;
+
+    void deliver(const handlers& callbacks) const {
+      if (const auto& callback = callbacks.*handler) {
+        callback();
+      }
+    }
+  };
+
+  struct error_notification {
+    const std::string& message;
+
+    void deliver(const handlers& callbacks) const {
+      if (callbacks.error_occurred) {
+        callbacks.error_occurred(message);
+      }
+    }
+  };
+
+  using notification = std::variant<sleep_notification, power_notification, error_notification>;
+
   void release_pending_power_responses() {
     std::vector<pending_power_response_ptr> responses;
 
@@ -215,12 +319,13 @@ private:
     }
   }
 
-  void handle_sleep_prevention_message(sleep_prevention_signal& signal,
+  void handle_sleep_prevention_message(sleep_handler_member _Nonnull handler,
                                        void* _Nullable message_argument) {
     auto notification_id = reinterpret_cast<intptr_t>(message_argument);
     auto kernel_port = kernel_port_;
 
-    if (signal.empty()) {
+    const auto& subscribers = handler == &handlers::system_will_sleep ? sleep_handlers_->will_sleep : sleep_handlers_->can_sleep;
+    if (subscribers.load() == 0) {
       IOAllowPowerChange(kernel_port,
                          notification_id);
       return;
@@ -235,16 +340,12 @@ private:
     }
 
     auto wait = response->get_wait();
-    auto signal_ptr = &signal;
-
-    if (enqueue_to_dispatcher([kernel_port, notification_id, wait, response, signal_ptr] {
-          if (!response->try_start_callback()) {
-            return;
+    if (enqueue_to_dispatcher([this, handler, kernel_port, notification_id, response] {
+          notifications_(sleep_notification{handler, kernel_port, notification_id, response});
+          // A subscription may have disconnected after this request was queued.
+          if (response->allow_power_change_if_callback_not_started()) {
+            response->notify_wait();
           }
-
-          (*signal_ptr)(kernel_port,
-                        notification_id,
-                        wait);
         })) {
       // Stop blocking the IOKit power callback after the expected response window.
       if (!wait->wait_notice_for(sleep_prevention_wait_timeout)) {
@@ -282,7 +383,8 @@ private:
         &notifier_);
     if (!kernel_port_) {
       enqueue_to_dispatcher([this] {
-        error_occurred("IORegisterForSystemPower is failed.");
+        const std::string message("IORegisterForSystemPower is failed.");
+        notifications_(error_notification{message});
       });
       return;
     }
@@ -294,7 +396,8 @@ private:
       cleanup_registration();
 
       enqueue_to_dispatcher([this] {
-        error_occurred("IONotificationPortGetRunLoopSource is failed.");
+        const std::string message("IONotificationPortGetRunLoopSource is failed.");
+        notifications_(error_notification{message});
       });
       return;
     }
@@ -310,7 +413,8 @@ private:
       iokit_return r = IODeregisterForSystemPower(&notifier_);
       if (!r) {
         enqueue_to_dispatcher([this, r] {
-          error_occurred(std::string("IODeregisterForSystemPower is failed: ") + r.to_string());
+          const auto message = std::string("IODeregisterForSystemPower is failed: ") + r.to_string();
+          notifications_(error_notification{message});
         });
       }
 
@@ -321,7 +425,8 @@ private:
       kern_return r = IOServiceClose(kernel_port_);
       if (!r) {
         enqueue_to_dispatcher([this, r] {
-          error_occurred(std::string("IOServiceClose is failed: ") + r.to_string());
+          const auto message = std::string("IOServiceClose is failed: ") + r.to_string();
+          notifications_(error_notification{message});
         });
       }
 
@@ -344,34 +449,37 @@ private:
                 void* _Nullable message_argument) {
     switch (message_type) {
       case kIOMessageSystemWillSleep:
-        handle_sleep_prevention_message(system_will_sleep,
+        handle_sleep_prevention_message(&handlers::system_will_sleep,
                                         message_argument);
         break;
 
       case kIOMessageSystemWillPowerOn:
         enqueue_to_dispatcher([this] {
-          system_will_power_on();
+          notifications_(power_notification{&handlers::system_will_power_on});
         });
         break;
 
       case kIOMessageSystemHasPoweredOn:
         enqueue_to_dispatcher([this] {
-          system_has_powered_on();
+          notifications_(power_notification{&handlers::system_has_powered_on});
         });
         break;
 
       case kIOMessageCanSystemSleep:
-        handle_sleep_prevention_message(can_system_sleep,
+        handle_sleep_prevention_message(&handlers::can_system_sleep,
                                         message_argument);
         break;
 
       case kIOMessageSystemWillNotSleep:
         enqueue_to_dispatcher([this] {
-          system_will_not_sleep();
+          notifications_(power_notification{&handlers::system_will_not_sleep});
         });
         break;
     }
   }
+
+  const std::shared_ptr<sleep_handler_counts> sleep_handlers_ = std::make_shared<sleep_handler_counts>();
+  signal_slot::signal<void(const notification&)> notifications_;
 
   not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread_;
 
