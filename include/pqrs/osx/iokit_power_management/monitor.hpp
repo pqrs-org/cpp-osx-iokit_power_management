@@ -5,9 +5,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <pqrs/cf/run_loop_thread.hpp>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/gsl.hpp>
@@ -25,37 +27,31 @@
 namespace pqrs::osx::iokit_power_management {
 
 namespace detail {
-// Tracks one sleep-prevention response while the run loop thread is waiting for
-// the dispatcher callback.
-//
-// If the dispatcher callback starts, the connected slot owns the final
-// IOAllowPowerChange or IOCancelPowerChange decision.
-// If no handler takes responsibility, the monitor falls back to
-// IOAllowPowerChange and wakes the run loop thread.
+// The dispatcher selects a decision. Only the IOKit run loop sends it, so
+// the response is serialized with deregistration and closing the port.
 class pending_power_response final {
 public:
-  using allow_power_change_function = std::function<void(io_connect_t, intptr_t)>;
+  enum class decision { allow,
+                        cancel };
+  using power_change_function = std::function<void(io_connect_t, intptr_t)>;
 
   pending_power_response(
       io_connect_t kernel_port,
       intptr_t notification_id,
-      allow_power_change_function allow_power_change = [](auto kernel_port, auto notification_id) {
-        IOAllowPowerChange(kernel_port,
-                           notification_id);
+      bool can_cancel,
+      std::chrono::steady_clock::duration timeout,
+      power_change_function allow_power_change = [](auto port, auto id) {
+        IOAllowPowerChange(port, id);
+      },
+      power_change_function cancel_power_change = [](auto port, auto id) {
+        IOCancelPowerChange(port, id);
       })
-      : kernel_port_(kernel_port),         // Keep initializer list vertical.
-        notification_id_(notification_id), // Keep initializer list vertical.
-        allow_power_change_(std::move(allow_power_change)) {
-  }
-
-  [[nodiscard]] not_null_shared_ptr_t<thread_wait> get_wait() const {
-    return wait_;
+      : kernel_port_(kernel_port), notification_id_(notification_id), can_cancel_(can_cancel), deadline_(std::chrono::steady_clock::now() + timeout), allow_power_change_(std::move(allow_power_change)), cancel_power_change_(std::move(cancel_power_change)) {
   }
 
   [[nodiscard]] bool try_start_callback() {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (closed_ || callback_started_) {
+    std::lock_guard lock(mutex_);
+    if (closed_ || callback_started_ || std::chrono::steady_clock::now() >= deadline_) {
       return false;
     }
 
@@ -63,26 +59,58 @@ public:
     return true;
   }
 
-  // If detach_from_dispatcher removes the queued dispatcher callback before it
-  // starts, call IOAllowPowerChange here instead of the connected slot.
-  bool allow_power_change_if_callback_not_started() {
-    bool allow = false;
-
+  [[nodiscard]] bool decide(decision value) {
     {
-      std::lock_guard<std::mutex> lock(mutex_);
+      std::lock_guard lock(mutex_);
+      if (closed_ || !callback_started_ || decision_ ||
+          std::chrono::steady_clock::now() >= deadline_ ||
+          (value == decision::cancel && !can_cancel_)) {
+        return false;
+      }
+      decision_ = value;
+    }
 
-      if (!callback_started_ &&
-          !closed_) {
-        closed_ = true;
-        allow = true;
+    notify_wait();
+    return true;
+  }
+
+  // Finish on the run loop before it can stop the monitor. Close the response
+  // first so a retained handle cannot submit a late or duplicate decision.
+  void finish() {
+    decision value;
+    {
+      std::lock_guard lock(mutex_);
+      if (closed_) {
+        return;
+      }
+      closed_ = true;
+      value = decision_.value_or(decision::allow);
+    }
+
+    if (value == decision::cancel) {
+      cancel_power_change_(kernel_port_, notification_id_);
+    } else {
+      allow_power_change_(kernel_port_, notification_id_);
+    }
+  }
+
+  void notify_wait_if_callback_not_started() {
+    {
+      std::lock_guard lock(mutex_);
+      if (callback_started_) {
+        return;
       }
     }
 
-    if (allow) {
-      allow_power_change_(kernel_port_,
-                          notification_id_);
-    }
-    return allow;
+    notify_wait();
+  }
+
+  void wait_for_decision() {
+    (void)wait_->wait_notice_for(deadline_ - std::chrono::steady_clock::now());
+  }
+
+  [[nodiscard]] not_null_shared_ptr_t<thread_wait> get_wait() const {
+    return wait_;
   }
 
   void notify_wait() {
@@ -92,10 +120,13 @@ public:
 private:
   io_connect_t kernel_port_;
   intptr_t notification_id_;
-  allow_power_change_function allow_power_change_;
-
+  bool can_cancel_;
+  std::chrono::steady_clock::time_point deadline_;
+  power_change_function allow_power_change_;
+  power_change_function cancel_power_change_;
   not_null_shared_ptr_t<thread_wait> wait_{make_thread_wait()};
   std::mutex mutex_;
+  std::optional<decision> decision_;
   bool callback_started_{false};
   bool closed_{false};
 };
@@ -110,7 +141,29 @@ public:
   class lifetime final {};
 
   static constexpr auto sleep_prevention_wait_timeout = std::chrono::seconds(30);
-  using sleep_prevention_handler = std::function<void(io_connect_t, intptr_t, not_null_shared_ptr_t<thread_wait>)>;
+  // A handler may copy this response to answer later. The return value
+  // indicates whether its decision was accepted for delivery to IOKit.
+  class sleep_response final {
+  public:
+    [[nodiscard]] bool allow() const {
+      return response_ && response_->decide(detail::pending_power_response::decision::allow);
+    }
+
+    [[nodiscard]] bool cancel() const {
+      return response_ && response_->decide(detail::pending_power_response::decision::cancel);
+    }
+
+  private:
+    friend class monitor;
+
+    explicit sleep_response(std::shared_ptr<detail::pending_power_response> response)
+        : response_(std::move(response)) {
+    }
+
+    std::shared_ptr<detail::pending_power_response> response_;
+  };
+
+  using sleep_prevention_handler = std::function<void(sleep_response)>;
 
   struct handlers final {
     sleep_prevention_handler system_will_sleep{};
@@ -127,9 +180,9 @@ public:
   // Reset or destroy the connection outside its callbacks.
   //
   // The first connected handler for each sleep request owns the response.
-  // It must acknowledge the request and notify wait. Use IOAllowPowerChange
-  // for system_will_sleep. A can_system_sleep handler can also veto sleep
-  // with IOCancelPowerChange.
+  // It can call allow() for either event or cancel() for can_system_sleep.
+  // The monitor allows sleep if no decision arrives before the deadline or
+  // the monitor is destroyed. Late and duplicate decisions return false.
   [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) {
     return connect(handlers(callbacks));
   }
@@ -175,7 +228,7 @@ public:
     // dispatcher_client
 
     detach_from_dispatcher();
-    release_pending_power_responses();
+    wake_pending_power_responses();
     lifetime_.reset();
 
     // `registered_` covers cleanup after start() has finished.
@@ -265,13 +318,11 @@ private:
 
   struct sleep_notification {
     sleep_handler_member _Nonnull handler;
-    io_connect_t kernel_port;
-    intptr_t notification_id;
     const pending_power_response_ptr& response;
 
     void deliver(const handlers& callbacks) const {
       if (const auto& callback = callbacks.*handler; callback && response->try_start_callback()) {
-        callback(kernel_port, notification_id, response->get_wait());
+        callback(sleep_response{response.get()});
       }
     }
   };
@@ -298,7 +349,7 @@ private:
 
   using notification = std::variant<sleep_notification, power_notification, error_notification>;
 
-  void release_pending_power_responses() {
+  void wake_pending_power_responses() {
     std::vector<pending_power_response_ptr> responses;
 
     {
@@ -313,8 +364,7 @@ private:
     }
 
     for (const auto& response : responses) {
-      response->allow_power_change_if_callback_not_started();
-      // Wake handle_sleep_prevention_message immediately if it is waiting in wait_notice_for.
+      // The run loop wakes and finishes the response before stopping.
       response->notify_wait();
     }
   }
@@ -324,36 +374,33 @@ private:
     auto notification_id = reinterpret_cast<intptr_t>(message_argument);
     auto kernel_port = kernel_port_;
 
-    const auto& subscribers = handler == &handlers::system_will_sleep ? sleep_handlers_->will_sleep : sleep_handlers_->can_sleep;
+    const bool can_cancel = handler == &handlers::can_system_sleep;
+    const auto& subscribers = can_cancel ? sleep_handlers_->can_sleep : sleep_handlers_->will_sleep;
     if (subscribers.load() == 0) {
       IOAllowPowerChange(kernel_port,
                          notification_id);
       return;
     }
 
-    pending_power_response_ptr response = std::make_shared<detail::pending_power_response>(kernel_port,
-                                                                                           notification_id);
+    pending_power_response_ptr response = std::make_shared<detail::pending_power_response>(
+        kernel_port, notification_id, can_cancel, sleep_prevention_wait_timeout);
 
     {
       std::lock_guard<std::mutex> lock(pending_power_responses_mutex_);
       pending_power_responses_.insert(response);
     }
 
-    auto wait = response->get_wait();
-    if (enqueue_to_dispatcher([this, handler, kernel_port, notification_id, response] {
-          notifications_(sleep_notification{handler, kernel_port, notification_id, response});
+    if (enqueue_to_dispatcher([this, handler, response] {
+          notifications_(sleep_notification{handler, response});
           // A subscription may have disconnected after this request was queued.
-          if (response->allow_power_change_if_callback_not_started()) {
-            response->notify_wait();
-          }
+          response->notify_wait_if_callback_not_started();
         })) {
       // Stop blocking the IOKit power callback after the expected response window.
-      if (!wait->wait_notice_for(sleep_prevention_wait_timeout)) {
-        response->allow_power_change_if_callback_not_started();
-      }
-    } else {
-      response->allow_power_change_if_callback_not_started();
+      response->wait_for_decision();
     }
+
+    // Always finish the response before processing a queued stop.
+    response->finish();
 
     {
       std::lock_guard<std::mutex> lock(pending_power_responses_mutex_);
@@ -404,6 +451,8 @@ private:
   }
 
   void stop() {
+    // The next registration must not deliver any notifications queued by this one.
+    ++registration_generation_;
     cleanup_registration();
   }
 
@@ -445,6 +494,15 @@ private:
     registered_ = false;
   }
 
+  void enqueue_power_notification(std::function<void()> handlers::* _Nonnull handler) {
+    const auto generation = registration_generation_.load();
+    enqueue_to_dispatcher([this, handler, generation] {
+      if (generation == registration_generation_.load()) {
+        notifications_(power_notification{handler});
+      }
+    });
+  }
+
   void callback(uint32_t message_type,
                 void* _Nullable message_argument) {
     switch (message_type) {
@@ -454,15 +512,11 @@ private:
         break;
 
       case kIOMessageSystemWillPowerOn:
-        enqueue_to_dispatcher([this] {
-          notifications_(power_notification{&handlers::system_will_power_on});
-        });
+        enqueue_power_notification(&handlers::system_will_power_on);
         break;
 
       case kIOMessageSystemHasPoweredOn:
-        enqueue_to_dispatcher([this] {
-          notifications_(power_notification{&handlers::system_has_powered_on});
-        });
+        enqueue_power_notification(&handlers::system_has_powered_on);
         break;
 
       case kIOMessageCanSystemSleep:
@@ -471,9 +525,7 @@ private:
         break;
 
       case kIOMessageSystemWillNotSleep:
-        enqueue_to_dispatcher([this] {
-          notifications_(power_notification{&handlers::system_will_not_sleep});
-        });
+        enqueue_power_notification(&handlers::system_will_not_sleep);
         break;
     }
   }
@@ -486,6 +538,7 @@ private:
   std::shared_ptr<lifetime> lifetime_{std::make_shared<lifetime>()};
   not_null_shared_ptr_t<std::atomic<std::size_t>> run_loop_tasks_{std::make_shared<std::atomic<std::size_t>>(0)};
   std::atomic<bool> registered_{false};
+  std::atomic<std::uint64_t> registration_generation_{0};
   std::mutex pending_power_responses_mutex_;
   std::unordered_set<pending_power_response_ptr> pending_power_responses_;
 

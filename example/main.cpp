@@ -47,10 +47,9 @@ int main() {
                                                                               run_loop_thread);
 
   auto connection = monitor->connect({
-      .system_will_sleep = [](auto kernel_port, auto notification_id, const auto& wait) {
+      .system_will_sleep = [](const auto& response) {
         std::cout << "system_will_sleep" << std::endl;
-        IOAllowPowerChange(kernel_port, notification_id);
-        wait->notify();
+        (void)response.allow();
       },
       .system_will_power_on = [] {
         std::cout << "system_will_power_on" << std::endl;
@@ -58,10 +57,9 @@ int main() {
       .system_has_powered_on = [] {
         std::cout << "system_has_powered_on" << std::endl;
       },
-      .can_system_sleep = [](auto kernel_port, auto notification_id, const auto& wait) {
+      .can_system_sleep = [](const auto& response) {
         std::cout << "can_system_sleep" << std::endl;
-        IOAllowPowerChange(kernel_port, notification_id);
-        wait->notify();
+        (void)response.allow();
       },
       .system_will_not_sleep = [] {
         std::cout << "system_will_not_sleep" << std::endl;

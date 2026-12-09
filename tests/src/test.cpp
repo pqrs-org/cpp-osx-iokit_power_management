@@ -18,50 +18,81 @@ int main() {
   using namespace boost::ut::literals;
   using namespace std::chrono_literals;
 
-  "pending_power_response allows exactly once before callback starts"_test = [] {
+  using pending_response = pqrs::osx::iokit_power_management::detail::pending_power_response;
+  using decision = pending_response::decision;
+
+  "pending_power_response allows exactly once if no handler starts"_test = [] {
     int allow_count = 0;
+    pending_response response(123, 456, false, 3s, [&](auto kernel_port, auto notification_id) {
+      ++allow_count;
+      expect(kernel_port == 123);
+      expect(notification_id == 456);
+    });
 
-    pqrs::osx::iokit_power_management::detail::pending_power_response response(
-        123,
-        456,
-        [&](auto kernel_port, auto notification_id) {
-          ++allow_count;
-          expect(kernel_port == 123);
-          expect(notification_id == 456);
-        });
-
-    response.allow_power_change_if_callback_not_started();
-
-    expect(allow_count == 1_i);
-    expect(!response.get_wait()->wait_notice_for(0ms));
-    response.notify_wait();
+    response.notify_wait_if_callback_not_started();
     expect(response.get_wait()->wait_notice_for(0ms));
-    expect(!response.try_start_callback());
+    expect(allow_count == 0_i);
 
-    response.allow_power_change_if_callback_not_started();
+    response.finish();
+    expect(allow_count == 1_i);
+    expect(!response.try_start_callback());
+    expect(!response.decide(decision::allow));
+
+    response.finish();
     expect(allow_count == 1_i);
   };
 
-  "pending_power_response does not allow after callback starts"_test = [] {
+  "pending_power_response sends the first valid decision on finish"_test = [] {
     int allow_count = 0;
-
-    pqrs::osx::iokit_power_management::detail::pending_power_response response(
-        123,
-        456,
+    int cancel_count = 0;
+    pending_response response(
+        123, 456, true, 3s,
         [&](auto, auto) {
           ++allow_count;
+        },
+        [&](auto, auto) {
+          ++cancel_count;
         });
 
-    expect(!response.get_wait()->wait_notice_for(1ms));
+    expect(!response.decide(decision::cancel));
     expect(response.try_start_callback());
     expect(!response.try_start_callback());
-
-    expect(!response.allow_power_change_if_callback_not_started());
-
-    expect(allow_count == 0_i);
+    response.notify_wait_if_callback_not_started();
     expect(!response.get_wait()->wait_notice_for(0ms));
-    response.notify_wait();
+
+    expect(response.decide(decision::cancel));
     expect(response.get_wait()->wait_notice_for(0ms));
+    expect(!response.decide(decision::allow));
+    expect(cancel_count == 0_i);
+    response.finish();
+    expect(allow_count == 0_i);
+    expect(cancel_count == 1_i);
+    expect(!response.decide(decision::cancel));
+  };
+
+  "pending_power_response rejects vetoes for system_will_sleep"_test = [] {
+    int allow_count = 0;
+    pending_response response(123, 456, false, 3s, [&](auto, auto) {
+      ++allow_count;
+    });
+    expect(response.try_start_callback());
+    expect(!response.decide(decision::cancel));
+    expect(response.decide(decision::allow));
+    response.finish();
+    expect(allow_count == 1_i);
+  };
+
+  "pending_power_response allows sleep when a selected handler misses its deadline"_test = [] {
+    int allow_count = 0;
+    pending_response response(123, 456, true, 500ms, [&](auto, auto) {
+      ++allow_count;
+    });
+    expect(response.try_start_callback());
+    response.wait_for_decision();
+    expect(!response.decide(decision::cancel));
+    response.finish();
+    expect(allow_count == 1_i);
+    expect(!response.decide(decision::allow));
   };
 
   "pending_power_response allows when queued dispatcher callback is detached before running"_test = [] {
@@ -87,6 +118,8 @@ int main() {
     auto response = std::make_shared<pqrs::osx::iokit_power_management::detail::pending_power_response>(
         123,
         456,
+        false,
+        3s,
         [&](auto kernel_port, auto notification_id) {
           ++allow_count;
           expect(kernel_port == 123);
@@ -103,8 +136,10 @@ int main() {
     }));
 
     target.detach_from_dispatcher();
-    response->allow_power_change_if_callback_not_started();
     response->notify_wait();
+    expect(wait->wait_notice_for(0ms));
+    expect(allow_count.load() == 0_i);
+    response->finish();
 
     release_blocker->notify();
     blocker.detach_from_dispatcher();
@@ -126,7 +161,7 @@ int main() {
     expect(!monitor->connect({}).connected());
 
     pqrs::osx::iokit_power_management::monitor::handlers handlers{
-        .system_will_sleep = [](auto, auto, const auto&) {},
+        .system_will_sleep = [](const auto&) {},
         .error_occurred = [](const auto&) {},
     };
     auto first = monitor->connect(handlers);
