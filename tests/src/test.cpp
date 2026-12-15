@@ -1,7 +1,22 @@
+#include <pqrs/thread_wait.hpp>
 #include <atomic>
 #include <boost/ut.hpp>
 #include <pqrs/osx/iokit_power_management.hpp>
 #include <utility>
+
+
+// Test tasks own their dispatcher registration through the public client API.
+class test_dispatcher_client final : public pqrs::dispatcher::dispatcher_client {
+public:
+  explicit test_dispatcher_client(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher)
+      : dispatcher_client(std::move(dispatcher)) {
+  }
+  using dispatcher_client::detach_from_dispatcher;
+
+  ~test_dispatcher_client() override {
+    detach_from_dispatcher();
+  }
+};
 
 namespace {
 auto make_components() {
@@ -99,8 +114,8 @@ int main() {
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
 
-    pqrs::dispatcher::extra::dispatcher_client blocker(dispatcher);
-    pqrs::dispatcher::extra::dispatcher_client target(dispatcher);
+    test_dispatcher_client blocker(dispatcher);
+    test_dispatcher_client target(dispatcher);
 
     auto blocker_started = pqrs::make_thread_wait();
     auto release_blocker = pqrs::make_thread_wait();
