@@ -1,9 +1,8 @@
-#include <pqrs/thread_wait.hpp>
 #include <atomic>
 #include <boost/ut.hpp>
 #include <pqrs/osx/iokit_power_management.hpp>
+#include <pqrs/thread_wait.hpp>
 #include <utility>
-
 
 // Test tasks own their dispatcher registration through the public client API.
 class test_dispatcher_client final : public pqrs::dispatcher::dispatcher_client {
