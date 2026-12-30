@@ -14,7 +14,6 @@ cpp-osx-iokit_power_management depends the following classes.
 - [pqrs::gsl](https://github.com/pqrs-org/cpp-gsl)
 - [pqrs::osx::iokit_return](https://github.com/pqrs-org/cpp-osx-iokit_return)
 - [pqrs::osx::kern_return](https://github.com/pqrs-org/cpp-osx-kern_return)
-- [pqrs::signal_slot](https://github.com/pqrs-org/cpp-signal_slot)
 
 ## Install
 

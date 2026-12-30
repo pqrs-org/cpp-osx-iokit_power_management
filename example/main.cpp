@@ -43,33 +43,40 @@ int main() {
   }
 #endif
 
-  auto monitor = std::make_unique<pqrs::osx::iokit_power_management::monitor>(dispatcher,
-                                                                              run_loop_thread);
-
-  auto connection = monitor->connect({
-      .system_will_sleep = [](const auto& response) {
-        std::cout << "system_will_sleep" << std::endl;
-        (void)response.allow();
-      },
-      .system_will_power_on = [] {
-        std::cout << "system_will_power_on" << std::endl;
-      },
-      .system_has_powered_on = [] {
-        std::cout << "system_has_powered_on" << std::endl;
-      },
-      .can_system_sleep = [](const auto& response) {
-        std::cout << "can_system_sleep" << std::endl;
-        (void)response.allow();
-      },
-      .system_will_not_sleep = [] {
-        std::cout << "system_will_not_sleep" << std::endl;
-      },
-      .error_occurred = [](const auto& message) {
-        std::cout << message << std::endl;
+  auto result = pqrs::osx::iokit_power_management::monitor::make({
+      .dispatcher = dispatcher,
+      .run_loop_thread = run_loop_thread,
+      .handlers = {
+          .system_will_sleep = [](const auto& response) {
+            std::cout << "system_will_sleep" << std::endl;
+            (void)response.allow();
+          },
+          .system_will_power_on = [] {
+            std::cout << "system_will_power_on" << std::endl;
+          },
+          .system_has_powered_on = [] {
+            std::cout << "system_has_powered_on" << std::endl;
+          },
+          .can_system_sleep = [](const auto& response) {
+            std::cout << "can_system_sleep" << std::endl;
+            (void)response.allow();
+          },
+          .system_will_not_sleep = [] {
+            std::cout << "system_will_not_sleep" << std::endl;
+          },
+          .error_occurred = [](const auto& message) {
+            std::cout << message << std::endl;
+          },
       },
   });
 
-  monitor->async_start();
+  if (!result) {
+    std::cerr << pqrs::osx::iokit_power_management::make_error_message(result.error()) << std::endl;
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+    return 1;
+  }
+  auto monitor = std::move(*result);
 
   int exit_status = 0;
   int received_signal;

@@ -1,6 +1,68 @@
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <atomic>
 #include <boost/ut.hpp>
+#include <thread>
+
+// Only the monitor's native boundary is replaced. The dispatcher and CF run
+// loop are real; no test can put the machine to sleep or veto a system sleep.
+namespace native {
+inline std::atomic<int> registrations{0}, deregistrations{0}, closes{0}, destroys{0}, allows{0}, cancels{0};
+inline std::atomic<int> allows_at_close{0};
+inline bool fail_registration = false;
+inline bool fail_source = false;
+inline IOServiceInterestCallback callback = nullptr;
+inline void* refcon = nullptr;
+inline CFRunLoopSourceRef source = nullptr;
+inline io_connect_t register_power(void* context, IONotificationPortRef* port, IOServiceInterestCallback handler, io_object_t* notifier) {
+  ++registrations;
+  if (fail_registration) { return 0; }
+  refcon = context;
+  callback = handler;
+  CFRunLoopSourceContext source_context{};
+  source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &source_context);
+  *port = reinterpret_cast<IONotificationPortRef>(source);
+  *notifier = 456;
+  return 123;
+}
+inline CFRunLoopSourceRef get_source(IONotificationPortRef) { return fail_source ? nullptr : source; }
+inline IOReturn deregister(io_object_t*) {
+  ++deregistrations;
+  return kIOReturnSuccess;
+}
+inline kern_return_t close(io_connect_t) {
+  allows_at_close = allows.load();
+  ++closes;
+  return KERN_SUCCESS;
+}
+inline void destroy(IONotificationPortRef) {
+  ++destroys;
+  CFRelease(source);
+  source = nullptr;
+}
+inline IOReturn allow(io_connect_t, intptr_t) {
+  ++allows;
+  return kIOReturnSuccess;
+}
+inline IOReturn cancel(io_connect_t, intptr_t) {
+  ++cancels;
+  return kIOReturnSuccess;
+}
+} // namespace native
+#define IORegisterForSystemPower native::register_power
+#define IONotificationPortGetRunLoopSource native::get_source
+#define IODeregisterForSystemPower native::deregister
+#define IOServiceClose native::close
+#define IONotificationPortDestroy native::destroy
+#define IOAllowPowerChange native::allow
+#define IOCancelPowerChange native::cancel
 #include <pqrs/osx/iokit_power_management.hpp>
+#undef IORegisterForSystemPower
+#undef IONotificationPortGetRunLoopSource
+#undef IODeregisterForSystemPower
+#undef IOServiceClose
+#undef IONotificationPortDestroy
+#undef IOAllowPowerChange
+#undef IOCancelPowerChange
 #include <pqrs/thread_wait.hpp>
 #include <utility>
 
@@ -43,7 +105,7 @@ int main() {
       expect(notification_id == 456);
     });
 
-    response.notify_wait_if_callback_not_started();
+    response.notify_wait();
     expect(response.get_wait()->wait_notice_for(0ms));
     expect(allow_count == 0_i);
 
@@ -71,7 +133,6 @@ int main() {
     expect(!response.decide(decision::cancel));
     expect(response.try_start_callback());
     expect(!response.try_start_callback());
-    response.notify_wait_if_callback_not_started();
     expect(!response.get_wait()->wait_notice_for(0ms));
 
     expect(response.decide(decision::cancel));
@@ -166,125 +227,222 @@ int main() {
     dispatcher = nullptr;
   };
 
-  "iokit_power_management::monitor"_test = [] {
+  using monitor = pqrs::osx::iokit_power_management::monitor;
+  using make_error = pqrs::osx::iokit_power_management::make_error;
+
+  "make rejects unavailable dispatchers and releases captures"_test = [] {
     auto [time_source, dispatcher, run_loop_thread] = make_components();
-
-    auto monitor = std::make_unique<pqrs::osx::iokit_power_management::monitor>(dispatcher,
-                                                                                run_loop_thread);
-
-    expect(!monitor->connect({}).connected());
-
-    pqrs::osx::iokit_power_management::monitor::handlers handlers{
-        .system_will_sleep = [](const auto&) {},
-        .error_occurred = [](const auto&) {},
-    };
-    auto first = monitor->connect(handlers);
-    expect(first.connected());
-    expect(static_cast<bool>(handlers.system_will_sleep));
-
-    auto second = monitor->connect(std::move(handlers));
-    expect(second.connected());
-    expect(!handlers.system_will_sleep);
-    expect(!handlers.error_occurred);
-
-    monitor = nullptr;
-    expect(!first.connected());
-    expect(!second.connected());
-
-    run_loop_thread->terminate();
-    run_loop_thread = nullptr;
-
+    auto capture = std::make_shared<int>(0);
+    auto weak = std::weak_ptr(capture);
     dispatcher->terminate();
-    dispatcher = nullptr;
+    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {.system_will_power_on = [capture = std::move(capture)] {}}});
+    expect(!result);
+    expect(result.error() == make_error::dispatcher_unavailable);
+    expect(weak.expired());
+    dispatcher.reset();
+    auto expired = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread});
+    expect(!expired);
+    expect(expired.error() == make_error::dispatcher_unavailable);
+    run_loop_thread->terminate();
   };
 
-  "iokit_power_management::monitor can be destroyed after run_loop_thread termination"_test = [] {
+  "make automatically registers and destruction completes native cleanup"_test = [] {
     auto [time_source, dispatcher, run_loop_thread] = make_components();
-
-    auto monitor = std::make_unique<pqrs::osx::iokit_power_management::monitor>(dispatcher,
-                                                                                run_loop_thread);
-
+    const auto before = native::registrations.load();
+    const auto closed = native::closes.load();
+    const auto deregistered = native::deregistrations.load();
+    const auto destroyed = native::destroys.load();
+    auto capture = std::make_shared<int>(0);
+    auto weak = std::weak_ptr(capture);
+    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {.system_will_sleep = [capture = std::move(capture)](auto response) {
+                                                                                                 static_cast<void>(response.allow());
+                                                                                               }}});
+    expect(result.has_value());
+    auto started = pqrs::make_thread_wait();
+    run_loop_thread->enqueue(^{ started->notify(); });
+    started->wait_notice();
+    expect(native::registrations.load() == before + 1);
+    result->reset();
+    expect(weak.expired());
+    expect(native::closes.load() == closed + 1);
+    expect(native::deregistrations.load() == deregistered + 1);
+    expect(native::destroys.load() == destroyed + 1);
     run_loop_thread->terminate();
-    run_loop_thread = nullptr;
-
-    monitor = nullptr;
-
     dispatcher->terminate();
-    dispatcher = nullptr;
   };
 
-  "iokit_power_management::monitor can be destroyed immediately after async_start"_test = [] {
+  "destruction waits for queued startup on a busy run loop"_test = [] {
     auto [time_source, dispatcher, run_loop_thread] = make_components();
-
-    auto monitor = std::make_unique<pqrs::osx::iokit_power_management::monitor>(dispatcher,
-                                                                                run_loop_thread);
-
-    monitor->async_start();
-    monitor = nullptr;
-
-    run_loop_thread->terminate();
-    run_loop_thread = nullptr;
-
-    dispatcher->terminate();
-    dispatcher = nullptr;
-  };
-
-  "iokit_power_management::monitor accepts async_start and async_stop back to back"_test = [] {
-    auto [time_source, dispatcher, run_loop_thread] = make_components();
-
-    auto monitor = std::make_unique<pqrs::osx::iokit_power_management::monitor>(dispatcher,
-                                                                                run_loop_thread);
-
-    monitor->async_start();
-    monitor->async_stop();
-    monitor = nullptr;
-
-    run_loop_thread->terminate();
-    run_loop_thread = nullptr;
-
-    dispatcher->terminate();
-    dispatcher = nullptr;
-  };
-
-  "iokit_power_management::monitor can be destroyed after queued async operations"_test = [] {
-    auto [time_source, dispatcher, run_loop_thread] = make_components();
-
-    auto monitor = std::make_unique<pqrs::osx::iokit_power_management::monitor>(dispatcher,
-                                                                                run_loop_thread);
-
-    monitor->async_start();
-    monitor->async_stop();
-    monitor->async_start();
-    monitor = nullptr;
-
-    run_loop_thread->terminate();
-    run_loop_thread = nullptr;
-
-    dispatcher->terminate();
-    dispatcher = nullptr;
-  };
-
-  "iokit_power_management::monitor can be destroyed from run_loop_thread"_test = [] {
-    auto [time_source, dispatcher, run_loop_thread] = make_components();
-
-    auto monitor = std::make_shared<std::shared_ptr<pqrs::osx::iokit_power_management::monitor>>(
-        std::make_shared<pqrs::osx::iokit_power_management::monitor>(dispatcher,
-                                                                     run_loop_thread));
-
-    (*monitor)->async_start();
-
-    auto wait = pqrs::make_thread_wait();
-    run_loop_thread->enqueue(^{
-      *monitor = nullptr;
-      wait->notify();
+    auto started = pqrs::make_thread_wait();
+    auto release = pqrs::make_thread_wait();
+    run_loop_thread->enqueue(^{ started->notify(); release->wait_notice(); });
+    started->wait_notice();
+    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread});
+    auto finished = pqrs::make_thread_wait();
+    std::thread destroyer([&] {
+      result->reset();
+      finished->notify();
     });
-    wait->wait_notice();
-
+    expect(!finished->wait_notice_for(30ms));
+    release->notify();
+    expect(finished->wait_notice_for(3s));
+    destroyer.join();
     run_loop_thread->terminate();
-    run_loop_thread = nullptr;
-
     dispatcher->terminate();
-    dispatcher = nullptr;
+  };
+
+  "make and destruction on the run loop cancel queued startup"_test = [] {
+    auto [time_source, dispatcher, run_loop_thread] = make_components();
+    const auto before = native::registrations.load();
+    auto finished = pqrs::make_thread_wait();
+    auto dispatcher_copy = dispatcher;
+    auto run_loop_copy = run_loop_thread;
+    run_loop_thread->enqueue(^{
+      auto result = monitor::make({.dispatcher = dispatcher_copy, .run_loop_thread = run_loop_copy});
+      result->reset();
+      finished->notify();
+    });
+    finished->wait_notice();
+    run_loop_thread->terminate();
+    expect(native::registrations.load() == before);
+    dispatcher->terminate();
+  };
+
+  "registration failure is delivered to the installed handler"_test = [] {
+    auto [time_source, dispatcher, run_loop_thread] = make_components();
+    native::fail_registration = true;
+    auto received = pqrs::make_thread_wait();
+    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {.error_occurred = [received](const auto& message) {
+                                                                                                 expect(message.find("IORegisterForSystemPower") != std::string::npos);
+                                                                                                 received->notify();
+                                                                                               }}});
+    expect(result.has_value());
+    expect(received->wait_notice_for(3s));
+    result->reset();
+    native::fail_registration = false;
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "destruction releases a retained sleep response before closing the port"_test = [] {
+    auto [time_source, dispatcher, run_loop_thread] = make_components();
+    const auto allowed = native::allows.load();
+    const auto closed = native::closes.load();
+    std::optional<monitor::sleep_response> response;
+    auto received = pqrs::make_thread_wait();
+    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {.system_will_sleep = [&](auto value) {
+                                                                                                 response = value;
+                                                                                                 received->notify();
+                                                                                               }}});
+    auto callback_finished = pqrs::make_thread_wait();
+    run_loop_thread->enqueue(^{
+      native::callback(native::refcon, 0, kIOMessageSystemWillSleep, reinterpret_cast<void*>(789));
+      callback_finished->notify();
+    });
+    expect(received->wait_notice_for(3s));
+    expect(native::allows.load() == allowed);
+    result->reset();
+    expect(callback_finished->wait_notice_for(0ms));
+    expect(native::allows.load() == allowed + 1);
+    expect(native::closes.load() == closed + 1);
+    expect(native::allows_at_close.load() == allowed + 1);
+    expect(!response->allow());
+    expect(!response->cancel());
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "run loop source failure cleans partial registration"_test = [] {
+    auto [time_source, dispatcher, run_loop_thread] = make_components();
+    const auto closed = native::closes.load();
+    const auto destroyed = native::destroys.load();
+    native::fail_source = true;
+    auto received = pqrs::make_thread_wait();
+    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {.error_occurred = [received](const auto& message) {
+                                                                                                 expect(message.find("IONotificationPortGetRunLoopSource") != std::string::npos);
+                                                                                                 received->notify();
+                                                                                               }}});
+    expect(result.has_value());
+    expect(received->wait_notice_for(3s));
+    result->reset();
+    expect(native::closes.load() == closed + 1);
+    expect(native::destroys.load() == destroyed + 1);
+    native::fail_source = false;
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "destruction waits for an executing notification handler"_test = [] {
+    auto [time_source, dispatcher, run_loop_thread] = make_components();
+    auto received = pqrs::make_thread_wait();
+    auto release = pqrs::make_thread_wait();
+    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {.system_has_powered_on = [received, release] {
+                                                                                                 received->notify();
+                                                                                                 release->wait_notice();
+                                                                                               }}});
+    run_loop_thread->enqueue(^{
+      native::callback(native::refcon, 0, kIOMessageSystemHasPoweredOn, nullptr);
+    });
+    expect(received->wait_notice_for(3s));
+    auto finished = pqrs::make_thread_wait();
+    std::thread destroyer([&] {
+      result->reset();
+      finished->notify();
+    });
+    expect(!finished->wait_notice_for(30ms));
+    release->notify();
+    expect(finished->wait_notice_for(3s));
+    destroyer.join();
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "sleep handlers preserve cancellation rules on the dispatcher"_test = [] {
+    auto [time_source, dispatcher, run_loop_thread] = make_components();
+    const auto allowed = native::allows.load();
+    const auto cancelled = native::cancels.load();
+    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {
+                                                                                                   .system_will_sleep = [](auto response) {
+                                                                                                     expect(!response.cancel());
+                                                                                                     expect(response.allow());
+                                                                                                     expect(!response.allow());
+                                                                                                   },
+                                                                                                   .can_system_sleep = [](auto response) {
+                                                                                                     expect(response.cancel());
+                                                                                                     expect(!response.cancel());
+                                                                                                   },
+                                                                                               }});
+    auto finished = pqrs::make_thread_wait();
+    run_loop_thread->enqueue(^{
+      native::callback(native::refcon, 0, kIOMessageSystemWillSleep, reinterpret_cast<void*>(1));
+      native::callback(native::refcon, 0, kIOMessageCanSystemSleep, reinterpret_cast<void*>(2));
+      finished->notify();
+    });
+    expect(finished->wait_notice_for(3s));
+    expect(native::allows.load() == allowed + 1);
+    expect(native::cancels.load() == cancelled + 1);
+    result->reset();
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "missing sleep handlers allow immediately and native cleanup works on the run loop"_test = [] {
+    auto [time_source, dispatcher, run_loop_thread] = make_components();
+    const auto allowed = native::allows.load();
+    const auto closed = native::closes.load();
+    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread});
+    auto state = &result;
+    auto finished = pqrs::make_thread_wait();
+    run_loop_thread->enqueue(^{
+      native::callback(native::refcon, 0, kIOMessageCanSystemSleep, nullptr);
+      (*state)->reset();
+      finished->notify();
+    });
+    expect(finished->wait_notice_for(3s));
+    expect(native::allows.load() == allowed + 1);
+    expect(native::closes.load() == closed + 1);
+    run_loop_thread->terminate();
+    dispatcher->terminate();
   };
 
   return 0;
