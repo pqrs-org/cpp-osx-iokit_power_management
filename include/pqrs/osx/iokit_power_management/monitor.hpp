@@ -27,20 +27,30 @@ class pending_power_response final {
 public:
   enum class decision { allow,
                         cancel };
-  using power_change_function = std::function<void(io_connect_t, intptr_t)>;
+  using power_change_function = std::function<void(io_connect_t,
+                                                   intptr_t)>;
 
   pending_power_response(
       io_connect_t kernel_port,
       intptr_t notification_id,
       bool can_cancel,
       std::chrono::steady_clock::duration timeout,
-      power_change_function allow_power_change = [](auto port, auto id) {
-        IOAllowPowerChange(port, id);
+      power_change_function allow_power_change = [](auto port,
+                                                    auto id) {
+        IOAllowPowerChange(port,
+                           id);
       },
-      power_change_function cancel_power_change = [](auto port, auto id) {
-        IOCancelPowerChange(port, id);
+      power_change_function cancel_power_change = [](auto port,
+                                                     auto id) {
+        IOCancelPowerChange(port,
+                            id);
       })
-      : kernel_port_(kernel_port), notification_id_(notification_id), can_cancel_(can_cancel), deadline_(std::chrono::steady_clock::now() + timeout), allow_power_change_(std::move(allow_power_change)), cancel_power_change_(std::move(cancel_power_change)) {
+      : kernel_port_(kernel_port),
+        notification_id_(notification_id),
+        can_cancel_(can_cancel),
+        deadline_(std::chrono::steady_clock::now() + timeout),
+        allow_power_change_(std::move(allow_power_change)),
+        cancel_power_change_(std::move(cancel_power_change)) {
   }
 
   [[nodiscard]] bool try_start_callback() {
@@ -82,9 +92,11 @@ public:
     }
 
     if (value == decision::cancel) {
-      cancel_power_change_(kernel_port_, notification_id_);
+      cancel_power_change_(kernel_port_,
+                           notification_id_);
     } else {
-      allow_power_change_(kernel_port_, notification_id_);
+      allow_power_change_(kernel_port_,
+                          notification_id_);
     }
   }
 
@@ -194,7 +206,9 @@ public:
     if (!dispatcher) {
       return std::unexpected(make_error::dispatcher_unavailable);
     }
-    auto result = std::unique_ptr<monitor>(new monitor(dispatcher, std::move(parameters.run_loop_thread), std::move(parameters.handlers)));
+    auto result = std::unique_ptr<monitor>(new monitor(dispatcher,
+                                                       std::move(parameters.run_loop_thread),
+                                                       std::move(parameters.handlers)));
     if (!result->attached()) {
       return std::unexpected(make_error::dispatcher_unavailable);
     }
@@ -261,7 +275,8 @@ private:
     std::shared_ptr<detail::pending_power_response> response;
     {
       std::lock_guard lock(pending_power_response_mutex_);
-      response = std::exchange(pending_power_response_, nullptr);
+      response = std::exchange(pending_power_response_,
+                               nullptr);
     }
     if (response) {
       // The run loop wakes and finishes the response before deregistration.
@@ -282,7 +297,10 @@ private:
     }
 
     pending_power_response_ptr response = std::make_shared<detail::pending_power_response>(
-        kernel_port, notification_id, can_cancel, sleep_prevention_wait_timeout);
+        kernel_port,
+        notification_id,
+        can_cancel,
+        sleep_prevention_wait_timeout);
 
     {
       std::lock_guard<std::mutex> lock(pending_power_response_mutex_);

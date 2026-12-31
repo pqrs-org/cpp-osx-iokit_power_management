@@ -19,7 +19,9 @@ inline io_connect_t register_power(void* context, IONotificationPortRef* port, I
   refcon = context;
   callback = handler;
   CFRunLoopSourceContext source_context{};
-  source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &source_context);
+  source = CFRunLoopSourceCreate(kCFAllocatorDefault,
+                                 0,
+                                 &source_context);
   *port = reinterpret_cast<IONotificationPortRef>(source);
   *notifier = 456;
   return 123;
@@ -85,7 +87,9 @@ auto make_components() {
   auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
   auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
 
-  return std::tuple{time_source, dispatcher, run_loop_thread};
+  return std::tuple{time_source,
+                    dispatcher,
+                    run_loop_thread};
 }
 } // namespace
 
@@ -99,11 +103,15 @@ int main() {
 
   "pending_power_response allows exactly once if no handler starts"_test = [] {
     int allow_count = 0;
-    pending_response response(123, 456, false, 3s, [&](auto kernel_port, auto notification_id) {
-      ++allow_count;
-      expect(kernel_port == 123);
-      expect(notification_id == 456);
-    });
+    pending_response response(123,
+                              456,
+                              false,
+                              3s, [&](auto kernel_port,
+                                      auto notification_id) {
+                                ++allow_count;
+                                expect(kernel_port == 123);
+                                expect(notification_id == 456);
+                              });
 
     response.notify_wait();
     expect(response.get_wait()->wait_notice_for(0ms));
@@ -122,11 +130,16 @@ int main() {
     int allow_count = 0;
     int cancel_count = 0;
     pending_response response(
-        123, 456, true, 3s,
-        [&](auto, auto) {
+        123,
+        456,
+        true,
+        3s,
+        [&](auto,
+            auto) {
           ++allow_count;
         },
-        [&](auto, auto) {
+        [&](auto,
+            auto) {
           ++cancel_count;
         });
 
@@ -147,9 +160,13 @@ int main() {
 
   "pending_power_response rejects vetoes for system_will_sleep"_test = [] {
     int allow_count = 0;
-    pending_response response(123, 456, false, 3s, [&](auto, auto) {
-      ++allow_count;
-    });
+    pending_response response(123,
+                              456,
+                              false,
+                              3s, [&](auto,
+                                      auto) {
+                                ++allow_count;
+                              });
     expect(response.try_start_callback());
     expect(!response.decide(decision::cancel));
     expect(response.decide(decision::allow));
@@ -159,9 +176,13 @@ int main() {
 
   "pending_power_response allows sleep when a selected handler misses its deadline"_test = [] {
     int allow_count = 0;
-    pending_response response(123, 456, true, 500ms, [&](auto, auto) {
-      ++allow_count;
-    });
+    pending_response response(123,
+                              456,
+                              true,
+                              500ms, [&](auto,
+                                         auto) {
+                                ++allow_count;
+                              });
     expect(response.try_start_callback());
     response.wait_for_decision();
     expect(!response.decide(decision::cancel));
@@ -195,7 +216,8 @@ int main() {
         456,
         false,
         3s,
-        [&](auto kernel_port, auto notification_id) {
+        [&](auto kernel_port,
+            auto notification_id) {
           ++allow_count;
           expect(kernel_port == 123);
           expect(notification_id == 456);
@@ -235,12 +257,15 @@ int main() {
     auto capture = std::make_shared<int>(0);
     auto weak = std::weak_ptr(capture);
     dispatcher->terminate();
-    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {.system_will_power_on = [capture = std::move(capture)] {}}});
+    auto result = monitor::make({.dispatcher = dispatcher,
+                                 .run_loop_thread = run_loop_thread,
+                                 .handlers = {.system_will_power_on = [capture = std::move(capture)] {}}});
     expect(!result);
     expect(result.error() == make_error::dispatcher_unavailable);
     expect(weak.expired());
     dispatcher.reset();
-    auto expired = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread});
+    auto expired = monitor::make({.dispatcher = dispatcher,
+                                  .run_loop_thread = run_loop_thread});
     expect(!expired);
     expect(expired.error() == make_error::dispatcher_unavailable);
     run_loop_thread->terminate();
@@ -254,9 +279,11 @@ int main() {
     const auto destroyed = native::destroys.load();
     auto capture = std::make_shared<int>(0);
     auto weak = std::weak_ptr(capture);
-    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {.system_will_sleep = [capture = std::move(capture)](auto response) {
-                                                                                                 static_cast<void>(response.allow());
-                                                                                               }}});
+    auto result = monitor::make({.dispatcher = dispatcher,
+                                 .run_loop_thread = run_loop_thread,
+                                 .handlers = {.system_will_sleep = [capture = std::move(capture)](auto response) {
+                                   static_cast<void>(response.allow());
+                                 }}});
     expect(result.has_value());
     auto started = pqrs::make_thread_wait();
     run_loop_thread->enqueue(^{ started->notify(); });
@@ -277,7 +304,8 @@ int main() {
     auto release = pqrs::make_thread_wait();
     run_loop_thread->enqueue(^{ started->notify(); release->wait_notice(); });
     started->wait_notice();
-    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread});
+    auto result = monitor::make({.dispatcher = dispatcher,
+                                 .run_loop_thread = run_loop_thread});
     auto finished = pqrs::make_thread_wait();
     std::thread destroyer([&] {
       result->reset();
@@ -298,7 +326,8 @@ int main() {
     auto dispatcher_copy = dispatcher;
     auto run_loop_copy = run_loop_thread;
     run_loop_thread->enqueue(^{
-      auto result = monitor::make({.dispatcher = dispatcher_copy, .run_loop_thread = run_loop_copy});
+      auto result = monitor::make({.dispatcher = dispatcher_copy,
+                                   .run_loop_thread = run_loop_copy});
       result->reset();
       finished->notify();
     });
@@ -312,10 +341,12 @@ int main() {
     auto [time_source, dispatcher, run_loop_thread] = make_components();
     native::fail_registration = true;
     auto received = pqrs::make_thread_wait();
-    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {.error_occurred = [received](const auto& message) {
-                                                                                                 expect(message.find("IORegisterForSystemPower") != std::string::npos);
-                                                                                                 received->notify();
-                                                                                               }}});
+    auto result = monitor::make({.dispatcher = dispatcher,
+                                 .run_loop_thread = run_loop_thread,
+                                 .handlers = {.error_occurred = [received](const auto& message) {
+                                   expect(message.find("IORegisterForSystemPower") != std::string::npos);
+                                   received->notify();
+                                 }}});
     expect(result.has_value());
     expect(received->wait_notice_for(3s));
     result->reset();
@@ -330,13 +361,18 @@ int main() {
     const auto closed = native::closes.load();
     std::optional<monitor::sleep_response> response;
     auto received = pqrs::make_thread_wait();
-    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {.system_will_sleep = [&](auto value) {
-                                                                                                 response = value;
-                                                                                                 received->notify();
-                                                                                               }}});
+    auto result = monitor::make({.dispatcher = dispatcher,
+                                 .run_loop_thread = run_loop_thread,
+                                 .handlers = {.system_will_sleep = [&](auto value) {
+                                   response = value;
+                                   received->notify();
+                                 }}});
     auto callback_finished = pqrs::make_thread_wait();
     run_loop_thread->enqueue(^{
-      native::callback(native::refcon, 0, kIOMessageSystemWillSleep, reinterpret_cast<void*>(789));
+      native::callback(native::refcon,
+                       0,
+                       kIOMessageSystemWillSleep,
+                       reinterpret_cast<void*>(789));
       callback_finished->notify();
     });
     expect(received->wait_notice_for(3s));
@@ -358,10 +394,12 @@ int main() {
     const auto destroyed = native::destroys.load();
     native::fail_source = true;
     auto received = pqrs::make_thread_wait();
-    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {.error_occurred = [received](const auto& message) {
-                                                                                                 expect(message.find("IONotificationPortGetRunLoopSource") != std::string::npos);
-                                                                                                 received->notify();
-                                                                                               }}});
+    auto result = monitor::make({.dispatcher = dispatcher,
+                                 .run_loop_thread = run_loop_thread,
+                                 .handlers = {.error_occurred = [received](const auto& message) {
+                                   expect(message.find("IONotificationPortGetRunLoopSource") != std::string::npos);
+                                   received->notify();
+                                 }}});
     expect(result.has_value());
     expect(received->wait_notice_for(3s));
     result->reset();
@@ -376,12 +414,17 @@ int main() {
     auto [time_source, dispatcher, run_loop_thread] = make_components();
     auto received = pqrs::make_thread_wait();
     auto release = pqrs::make_thread_wait();
-    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {.system_has_powered_on = [received, release] {
-                                                                                                 received->notify();
-                                                                                                 release->wait_notice();
-                                                                                               }}});
+    auto result = monitor::make({.dispatcher = dispatcher,
+                                 .run_loop_thread = run_loop_thread,
+                                 .handlers = {.system_has_powered_on = [received, release] {
+                                   received->notify();
+                                   release->wait_notice();
+                                 }}});
     run_loop_thread->enqueue(^{
-      native::callback(native::refcon, 0, kIOMessageSystemHasPoweredOn, nullptr);
+      native::callback(native::refcon,
+                       0,
+                       kIOMessageSystemHasPoweredOn,
+                       nullptr);
     });
     expect(received->wait_notice_for(3s));
     auto finished = pqrs::make_thread_wait();
@@ -401,21 +444,29 @@ int main() {
     auto [time_source, dispatcher, run_loop_thread] = make_components();
     const auto allowed = native::allows.load();
     const auto cancelled = native::cancels.load();
-    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread, .handlers = {
-                                                                                                   .system_will_sleep = [](auto response) {
-                                                                                                     expect(!response.cancel());
-                                                                                                     expect(response.allow());
-                                                                                                     expect(!response.allow());
-                                                                                                   },
-                                                                                                   .can_system_sleep = [](auto response) {
-                                                                                                     expect(response.cancel());
-                                                                                                     expect(!response.cancel());
-                                                                                                   },
-                                                                                               }});
+    auto result = monitor::make({.dispatcher = dispatcher,
+                                 .run_loop_thread = run_loop_thread,
+                                 .handlers = {
+                                     .system_will_sleep = [](auto response) {
+                                       expect(!response.cancel());
+                                       expect(response.allow());
+                                       expect(!response.allow());
+                                     },
+                                     .can_system_sleep = [](auto response) {
+                                       expect(response.cancel());
+                                       expect(!response.cancel());
+                                     },
+                                 }});
     auto finished = pqrs::make_thread_wait();
     run_loop_thread->enqueue(^{
-      native::callback(native::refcon, 0, kIOMessageSystemWillSleep, reinterpret_cast<void*>(1));
-      native::callback(native::refcon, 0, kIOMessageCanSystemSleep, reinterpret_cast<void*>(2));
+      native::callback(native::refcon,
+                       0,
+                       kIOMessageSystemWillSleep,
+                       reinterpret_cast<void*>(1));
+      native::callback(native::refcon,
+                       0,
+                       kIOMessageCanSystemSleep,
+                       reinterpret_cast<void*>(2));
       finished->notify();
     });
     expect(finished->wait_notice_for(3s));
@@ -430,11 +481,15 @@ int main() {
     auto [time_source, dispatcher, run_loop_thread] = make_components();
     const auto allowed = native::allows.load();
     const auto closed = native::closes.load();
-    auto result = monitor::make({.dispatcher = dispatcher, .run_loop_thread = run_loop_thread});
+    auto result = monitor::make({.dispatcher = dispatcher,
+                                 .run_loop_thread = run_loop_thread});
     auto state = &result;
     auto finished = pqrs::make_thread_wait();
     run_loop_thread->enqueue(^{
-      native::callback(native::refcon, 0, kIOMessageCanSystemSleep, nullptr);
+      native::callback(native::refcon,
+                       0,
+                       kIOMessageCanSystemSleep,
+                       nullptr);
       (*state)->reset();
       finished->notify();
     });

@@ -10,9 +10,13 @@
 int main() {
   sigset_t signals;
   sigemptyset(&signals);
-  sigaddset(&signals, SIGINT);
+  sigaddset(&signals,
+            SIGINT);
   // Block SIGINT before starting any threads so they inherit the mask.
-  if (const auto error = pthread_sigmask(SIG_BLOCK, &signals, nullptr); error != 0) {
+  if (const auto error = pthread_sigmask(SIG_BLOCK,
+                                         &signals,
+                                         nullptr);
+      error != 0) {
     std::cerr << "Failed to block SIGINT: " << std::strerror(error) << std::endl;
     return 1;
   }
@@ -22,7 +26,9 @@ int main() {
   struct sigaction action{};
   action.sa_handler = SIG_DFL;
   sigemptyset(&action.sa_mask);
-  if (sigaction(SIGINT, &action, nullptr) != 0) {
+  if (sigaction(SIGINT,
+                &action,
+                nullptr) != 0) {
     const auto error = errno;
     std::cerr << "Failed to restore the default SIGINT disposition: " << std::strerror(error) << std::endl;
     return 1;
@@ -80,7 +86,9 @@ int main() {
 
   int exit_status = 0;
   int received_signal;
-  if (const auto error = sigwait(&signals, &received_signal); error != 0) {
+  if (const auto error = sigwait(&signals,
+                                 &received_signal);
+      error != 0) {
     std::cerr << "Failed to wait for SIGINT: " << std::strerror(error) << std::endl;
     exit_status = 1;
   }
