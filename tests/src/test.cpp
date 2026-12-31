@@ -15,7 +15,9 @@ inline void* refcon = nullptr;
 inline CFRunLoopSourceRef source = nullptr;
 inline io_connect_t register_power(void* context, IONotificationPortRef* port, IOServiceInterestCallback handler, io_object_t* notifier) {
   ++registrations;
-  if (fail_registration) { return 0; }
+  if (fail_registration) {
+    return 0;
+  }
   refcon = context;
   callback = handler;
   CFRunLoopSourceContext source_context{};
@@ -286,7 +288,9 @@ int main() {
                                  }}});
     expect(result.has_value());
     auto started = pqrs::make_thread_wait();
-    run_loop_thread->enqueue(^{ started->notify(); });
+    run_loop_thread->enqueue(^{
+      started->notify();
+    });
     started->wait_notice();
     expect(native::registrations.load() == before + 1);
     result->reset();
@@ -302,7 +306,10 @@ int main() {
     auto [time_source, dispatcher, run_loop_thread] = make_components();
     auto started = pqrs::make_thread_wait();
     auto release = pqrs::make_thread_wait();
-    run_loop_thread->enqueue(^{ started->notify(); release->wait_notice(); });
+    run_loop_thread->enqueue(^{
+      started->notify();
+      release->wait_notice();
+    });
     started->wait_notice();
     auto result = monitor::make({.dispatcher = dispatcher,
                                  .run_loop_thread = run_loop_thread});
